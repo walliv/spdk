@@ -50,6 +50,8 @@ static char g_env_name[32];
 #define P2PBW_DEFAULT_DURATION  20
 #define P2PBW_DEFAULT_CORE_MASK "0x2"
 #define P2PBW_GBPS_DIVISOR      1e9
+#define LAT_BIN_NS              100
+#define LAT_NBINS               100000
 
 #define CEIL_4KB(x)  (((uint64_t)(x) + VALUE_4KB - 1) & ~(uint64_t)MASK_4KB)
 
@@ -115,6 +117,7 @@ struct p2pbw_drive {
     uint64_t                 sum_tsc;
     uint64_t                 min_tsc;
     uint64_t                 max_tsc;
+    uint64_t                 hist[LAT_NBINS]; /* 100 ns bins, last bin = overflow above 10 ms */
 
     bool                     draining;
     bool                     window_closed;
@@ -142,6 +145,7 @@ static const char  *g_ep_bdf[2]     = { P2PBW_DEFAULT_EP0_BDF, P2PBW_DEFAULT_EP1
 static const char  *g_dst_arg       = "dram";
 
 static volatile sig_atomic_t g_stop;
+static double g_ticks_per_bin;
 static uint64_t g_empty_polls;
 static uint64_t g_nonempty_polls;
 
@@ -480,6 +484,11 @@ io_complete(void *ctx, const struct spdk_nvme_cpl *cpl)
     if (tsc_diff > drive->max_tsc) {
         drive->max_tsc = tsc_diff;
     }
+    {
+        uint64_t bin = (uint64_t)((double)tsc_diff / g_ticks_per_bin);
+
+        drive->hist[bin < LAT_NBINS ? bin : LAT_NBINS - 1]++;
+    }
 
     if (!drive->window_closed) {
         drive->window_completions++;
@@ -705,6 +714,20 @@ report(void)
                "lat_us(mean/min/max)=%.1f/%.1f/%.1f errors=%" PRIu64 "\n",
                drive->traddr, dst_name(drive->dst), drive->window_completions, iops, gbps,
                mean_us, min_us, max_us, drive->errors);
+        {
+            static const double qs[] = { 0.50, 0.90, 0.99, 0.999, 0.9999 };
+            uint64_t acc = 0, b = 0;
+            uint32_t k;
+
+            printf("lat_pct_us n=%" PRIu64, drive->completions);
+            for (k = 0; k < 5; k++) {
+                while (b < LAT_NBINS && (double)acc < qs[k] * (double)drive->completions) {
+                    acc += drive->hist[b++];
+                }
+                printf(" p%g=%.1f", qs[k] * 100.0, (double)b * LAT_BIN_NS / 1e3);
+            }
+            printf("\n");
+        }
         if (drive->has_error) {
             printf("  first error: sct=0x%02x sc=0x%02x\n", drive->first_err_sct, drive->first_err_sc);
         }
@@ -854,6 +877,7 @@ main(int argc, char **argv)
         fprintf(stderr, "ERROR: spdk_env_init failed: %d\n", rc);
         return 1;
     }
+    g_ticks_per_bin = (double)spdk_get_ticks_hz() * LAT_BIN_NS / 1e9;
 
     signal(SIGINT, sig_handler);
     signal(SIGTERM, sig_handler);
