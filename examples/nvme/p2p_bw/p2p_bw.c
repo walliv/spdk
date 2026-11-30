@@ -102,6 +102,7 @@ struct p2pbw_drive {
     struct spdk_nvme_qpair  *qpair;
     uint32_t                 sector_size;
     uint32_t                 lba_count;
+    uint32_t                 align_lbas; /* random offset granularity, in LBAs */
     uint64_t                 num_ios;    /* random granule index range, exclusive upper bound */
     uint64_t                 rng_state;
     struct p2pbw_task       *tasks;
@@ -141,6 +142,7 @@ static uint64_t     g_num_ios_opt   = 0; /* -n, 0 = time based */
 static const char  *g_core_mask     = P2PBW_DEFAULT_CORE_MASK;
 static uint64_t     g_offset_opt    = 0;
 static bool         g_rotate        = false; /* --rotate: cycle every command over the whole window */
+static uint32_t     g_align_opt     = 0;     /* --align: offset granularity in bytes, 0 = io size */
 static const char  *g_ep_bdf[2]     = { P2PBW_DEFAULT_EP0_BDF, P2PBW_DEFAULT_EP1_BDF };
 static const char  *g_dst_arg       = "dram";
 
@@ -288,6 +290,7 @@ usage(const char *prog)
     printf("                    to 2 MiB (default: 0)\n");
     printf("  --ep0 <bdf>       EP0 PF1 BDF (default: %s)\n", P2PBW_DEFAULT_EP0_BDF);
     printf("  --ep1 <bdf>       EP1 PF1 BDF (default: %s)\n", P2PBW_DEFAULT_EP1_BDF);
+    printf("  --align <bytes>   granularity of random offsets, multiple of the sector size (default: io size)\n");
     printf("  -h                show this help\n");
 }
 
@@ -297,6 +300,7 @@ enum p2pbw_long_opt {
     P2PBW_OPT_EP0,
     P2PBW_OPT_EP1,
     P2PBW_OPT_ROTATE,
+    P2PBW_OPT_ALIGN,
 };
 
 #define P2PBW_GETOPT_STRING "r:q:o:t:n:c:h"
@@ -307,6 +311,7 @@ static const struct option g_p2pbw_long_opts[] = {
     { "ep0",    required_argument, NULL, P2PBW_OPT_EP0 },
     { "ep1",    required_argument, NULL, P2PBW_OPT_EP1 },
     { "rotate", no_argument,       NULL, P2PBW_OPT_ROTATE },
+    { "align",  required_argument, NULL, P2PBW_OPT_ALIGN },
     { "help",   no_argument,       NULL, 'h' },
     { 0, 0, 0, 0 }
 };
@@ -354,6 +359,9 @@ parse_args(int argc, char **argv)
             break;
         case P2PBW_OPT_EP0:
             g_ep_bdf[0] = optarg;
+            break;
+        case P2PBW_OPT_ALIGN:
+            g_align_opt = (uint32_t)strtoul(optarg, NULL, 0);
             break;
         case P2PBW_OPT_ROTATE:
             g_rotate = true;
@@ -514,7 +522,7 @@ submit_task(struct p2pbw_task *task)
 {
     struct p2pbw_drive *drive = task->drive;
     uint64_t             idx  = xorshift64(&drive->rng_state) % drive->num_ios;
-    uint64_t             lba  = idx * drive->lba_count;
+    uint64_t             lba  = idx * drive->align_lbas;
     int                   rc;
 
     if (g_rotate && drive->dst != P2PBW_DST_DRAM) {
@@ -963,7 +971,15 @@ main(int argc, char **argv)
         }
 
         num_sectors = spdk_nvme_ns_get_num_sectors(drive->ns);
-        drive->num_ios = num_sectors / drive->lba_count;
+        drive->align_lbas = g_align_opt ? g_align_opt / drive->sector_size : drive->lba_count;
+        if (drive->align_lbas == 0 || (g_align_opt % drive->sector_size) != 0) {
+            fprintf(stderr, "ERROR: %s: --align %u not a multiple of sector_size %u\n", drive->traddr,
+                    g_align_opt, drive->sector_size);
+            exit_code = 1;
+            goto cleanup;
+        }
+        drive->num_ios = num_sectors >= drive->lba_count ?
+                         (num_sectors - drive->lba_count) / drive->align_lbas + 1 : 0;
         if (drive->num_ios == 0) {
             fprintf(stderr, "ERROR: %s: namespace too small for io_size %u\n",
                     drive->traddr, g_io_size);
