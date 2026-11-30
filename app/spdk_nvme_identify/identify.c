@@ -2406,6 +2406,14 @@ print_controller(struct spdk_nvme_ctrlr *ctrlr, const struct spdk_nvme_transport
 		printf("\n");
 		printf("Warning Temperature Time:    %u minutes\n", health_page.warning_temp_time);
 		printf("Critical Temperature Time:   %u minutes\n", health_page.critical_temp_time);
+		{
+			uint32_t tm[4];
+
+			/* NVMe 1.3 TMT1/TMT2 transition counts and total times sit in the first 16 reserved bytes after temp_sensor */
+			memcpy(tm, health_page.reserved2, sizeof(tm));
+			printf("Thermal Management T1/T2 Trans Count: %u %u\n", tm[0], tm[1]);
+			printf("Thermal Management T1/T2 Total Time:  %u %u\n", tm[2], tm[3]);
+		}
 		for (i = 0; i < 8; i++) {
 			if (health_page.temp_sensor[i] != 0) {
 				printf("Temperature Sensor %d:        %u Kelvin (%d Celsius)\n",
